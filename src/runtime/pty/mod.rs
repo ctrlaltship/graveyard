@@ -8,9 +8,15 @@
 
 mod attach;
 mod host;
+mod viewport;
 
 pub use attach::run_attach;
 pub use host::run_host;
+pub(crate) use viewport::bind_pane;
+pub use viewport::{
+    ViewportBinding, attach_command, close_all_viewports, close_viewport, detach_pty, is_shown,
+    list_live_viewports, reassign_viewport, reserve_viewport, swap_viewports,
+};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,17 +25,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::sessions::shell_quote;
 use crate::{Result, files, invalid, native};
 
 /// Client to host: `0x01 len:u16 bytes` carries keyboard input.
 pub(crate) const FRAME_INPUT: u8 = 0x01;
 /// Client to host: `0x02 cols:u16 rows:u16` reports the viewport size.
 pub(crate) const FRAME_RESIZE: u8 = 0x02;
-/// Stored in a viewport record to tell its client to exit.
-const CLOSE_SENTINEL: &str = "CLOSE";
-/// A viewport record is trusted this long before its client has registered.
-const VIEWPORT_GRACE_SECS: i64 = 6;
 /// `sun_path` holds 104 bytes on macOS; stay under it with room for the NUL.
 const MAX_SOCKET_PATH: usize = 100;
 
@@ -81,29 +82,6 @@ impl PtyMeta {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ViewportBinding {
-    pub slot_id: String,
-    pub pty_id: String,
-    pub attach_pid: u32,
-    /// `pid:birth` of the viewport client. Empty until it registers.
-    #[serde(default)]
-    pub attach_key: String,
-    pub viewport_tty: String,
-    pub updated_at: i64,
-}
-
-impl ViewportBinding {
-    fn client_alive(&self) -> bool {
-        if self.attach_key.is_empty() {
-            self.attach_pid > 1
-                && native::brief(self.attach_pid).is_ok_and(|client| client.name == "graveyard")
-        } else {
-            native::alive(&self.attach_key)
-        }
-    }
-}
-
 pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -115,10 +93,6 @@ fn ptys_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("ptys")
 }
 
-fn viewports_dir(state_dir: &Path) -> PathBuf {
-    state_dir.join("viewports")
-}
-
 /// Session ids become file names, so only a canonical UUID is accepted.
 pub(crate) fn valid_pty_id(pty_id: &str) -> Result<String> {
     Uuid::parse_str(pty_id.trim())
@@ -126,24 +100,8 @@ pub(crate) fn valid_pty_id(pty_id: &str) -> Result<String> {
         .map_err(|_| invalid("session id must be a UUID"))
 }
 
-fn valid_slot_id(slot_id: &str) -> Result<&str> {
-    if slot_id.is_empty()
-        || slot_id.len() > 64
-        || !slot_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
-        return Err(invalid("invalid viewport slot id"));
-    }
-    Ok(slot_id)
-}
-
 fn meta_path(state_dir: &Path, pty_id: &str) -> PathBuf {
     ptys_dir(state_dir).join(format!("{pty_id}.json"))
-}
-
-fn viewport_path(state_dir: &Path, slot_id: &str) -> PathBuf {
-    viewports_dir(state_dir).join(format!("{slot_id}.json"))
 }
 
 /// How long a viewport waits for the host that replaces the one it lost.
@@ -347,179 +305,6 @@ pub fn list_live_ptys(state_dir: &Path) -> Vec<PtyMeta> {
             .then_with(|| a.pty_id.cmp(&b.pty_id))
     });
     out
-}
-
-/// Viewports whose client is running or was reserved moments ago.
-pub fn list_live_viewports(state_dir: &Path) -> Vec<ViewportBinding> {
-    let Ok(entries) = fs::read_dir(viewports_dir(state_dir)) else {
-        return Vec::new();
-    };
-    let now = unix_now();
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(slot) = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .filter(|stem| valid_slot_id(stem).is_ok())
-        else {
-            continue;
-        };
-        let Some(viewport) = files::read(&path, 65_536)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<ViewportBinding>(&bytes).ok())
-            .filter(|viewport| viewport.slot_id == slot)
-        else {
-            continue;
-        };
-        let recent = (now - viewport.updated_at).abs() <= VIEWPORT_GRACE_SECS;
-        let alive = viewport.client_alive();
-        if viewport.pty_id != CLOSE_SENTINEL && (alive || recent) {
-            out.push(viewport);
-        } else if !alive && !recent {
-            let _ = fs::remove_file(&path);
-        }
-    }
-    out.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
-    out
-}
-
-/// True when a running viewport client shows `pty_id`. A slot that is only
-/// reserved, for a pane whose client has not started, does not count.
-pub fn is_shown(state_dir: &Path, pty_id: &str) -> bool {
-    list_live_viewports(state_dir)
-        .iter()
-        .any(|viewport| viewport.pty_id.eq_ignore_ascii_case(pty_id) && viewport.client_alive())
-}
-
-fn read_viewport(state_dir: &Path, slot_id: &str) -> Option<ViewportBinding> {
-    let bytes = files::read(&viewport_path(state_dir, slot_id), 65_536).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-/// What a viewport client should do next, read from its record.
-pub(crate) enum ViewportTarget {
-    Show(String),
-    Close,
-}
-
-pub(crate) fn viewport_target(state_dir: &Path, slot_id: &str) -> Option<ViewportTarget> {
-    let viewport = read_viewport(state_dir, slot_id)?;
-    Some(if viewport.pty_id == CLOSE_SENTINEL {
-        ViewportTarget::Close
-    } else {
-        ViewportTarget::Show(viewport.pty_id)
-    })
-}
-
-/// Writes a viewport record and wakes its client so the change shows at once.
-pub(crate) fn write_viewport(state_dir: &Path, binding: &ViewportBinding) -> Result<()> {
-    valid_slot_id(&binding.slot_id)?;
-    files::write_cache(
-        &viewport_path(state_dir, &binding.slot_id),
-        &serde_json::to_vec(binding)?,
-    )?;
-    if !binding.attach_key.is_empty()
-        && native::key_pid(&binding.attach_key) != Some(std::process::id())
-    {
-        // The client's handler only interrupts its poll; the default action is to ignore.
-        native::signal(&binding.attach_key, libc::SIGWINCH);
-    }
-    Ok(())
-}
-
-pub(crate) fn remove_viewport(state_dir: &Path, slot_id: &str) {
-    let _ = fs::remove_file(viewport_path(state_dir, slot_id));
-}
-
-fn retarget(state_dir: &Path, slot_id: &str, target: &str) -> Result<()> {
-    let existing = read_viewport(state_dir, slot_id);
-    write_viewport(
-        state_dir,
-        &ViewportBinding {
-            slot_id: slot_id.to_owned(),
-            pty_id: target.to_owned(),
-            attach_pid: existing.as_ref().map_or(0, |e| e.attach_pid),
-            attach_key: existing
-                .as_ref()
-                .map(|e| e.attach_key.clone())
-                .unwrap_or_default(),
-            viewport_tty: existing.map(|e| e.viewport_tty).unwrap_or_default(),
-            updated_at: unix_now(),
-        },
-    )
-}
-
-/// Points an open viewport at another session. The session it showed keeps running.
-pub fn reassign_viewport(state_dir: &Path, slot_id: &str, pty_id: &str) -> Result<()> {
-    retarget(state_dir, slot_id, &valid_pty_id(pty_id)?)
-}
-
-/// Tells one viewport client to exit. Its session keeps running.
-pub fn close_viewport(state_dir: &Path, slot_id: &str) -> Result<()> {
-    retarget(state_dir, slot_id, CLOSE_SENTINEL)
-}
-
-/// Exchanges the sessions two open viewports show.
-pub fn swap_viewports(state_dir: &Path, slot_a: &str, slot_b: &str) -> Result<()> {
-    if slot_a == slot_b {
-        return Ok(());
-    }
-    let a = read_viewport(state_dir, slot_a).ok_or_else(|| invalid("viewport is not open"))?;
-    let b = read_viewport(state_dir, slot_b).ok_or_else(|| invalid("viewport is not open"))?;
-    retarget(state_dir, slot_a, &b.pty_id)?;
-    retarget(state_dir, slot_b, &a.pty_id)
-}
-
-/// Closes every viewport. Sessions keep running. Returns how many were told to close.
-pub fn close_all_viewports(state_dir: &Path) -> Result<usize> {
-    let mut closed = 0;
-    for viewport in list_live_viewports(state_dir) {
-        close_viewport(state_dir, &viewport.slot_id)?;
-        closed += 1;
-    }
-    Ok(closed)
-}
-
-/// Closes the viewports showing `pty_id`. The session keeps running.
-pub fn detach_pty(state_dir: &Path, pty_id: &str) -> Result<usize> {
-    let mut closed = 0;
-    for viewport in list_live_viewports(state_dir) {
-        if viewport.pty_id.eq_ignore_ascii_case(pty_id) {
-            close_viewport(state_dir, &viewport.slot_id)?;
-            closed += 1;
-        }
-    }
-    Ok(closed)
-}
-
-/// Reserves a viewport slot for a pane that is about to start its client.
-pub fn reserve_viewport(state_dir: &Path, slot_id: &str, pty_id: &str) -> Result<()> {
-    write_viewport(
-        state_dir,
-        &ViewportBinding {
-            slot_id: slot_id.to_owned(),
-            pty_id: valid_pty_id(pty_id)?,
-            attach_pid: 0,
-            attach_key: String::new(),
-            viewport_tty: String::new(),
-            updated_at: unix_now(),
-        },
-    )
-}
-
-/// The command a terminal pane runs to show a session.
-pub fn attach_command(exe: &Path, state_dir: &Path, pty_id: &str, slot_id: &str) -> String {
-    format!(
-        "{} --state-dir {} attach --pty {} --slot {}",
-        shell_quote(&exe.to_string_lossy()),
-        shell_quote(&state_dir.to_string_lossy()),
-        shell_quote(pty_id),
-        shell_quote(slot_id),
-    )
 }
 
 /// Starts a host for `pty_id` and returns once it is listening.

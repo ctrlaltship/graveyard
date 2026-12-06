@@ -6,19 +6,18 @@ use graveyard::lifecycle::{Binding, Phase};
 use graveyard::runtime::Resumed;
 use graveyard::sessions::{Agent, Store, default_state_dir};
 use graveyard::{
-    Error, Result, acpee, enroll, files, hook, install, invalid, native, process, runtime,
-    runtime_env, terminal, ui, watch,
+    Error, Result, acpee, enroll, files, hook, install, invalid, native, runtime, runtime_env,
+    terminal, ui, watch,
 };
 use serde_json::json;
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "A Ghostty sidebar for the coding agents you coordinate. Run it with no arguments."
+    about = "A Ghostty and Rex sidebar for the coding agents you coordinate. Run it with no arguments."
 )]
 struct Cli {
     /// Use another state directory.
@@ -97,6 +96,8 @@ enum Commands {
         pty: String,
         #[arg(long)]
         slot: Option<String>,
+        #[arg(long)]
+        sidebar: Option<uuid::Uuid>,
     },
 }
 
@@ -159,25 +160,9 @@ fn doctor(store: &Store) -> Vec<Check> {
         ),
         Check::pass("state", store.directory.display().to_string()),
     ];
-    let ghostty = files::find_program("ghostty").or_else(|| {
-        let bundled = PathBuf::from("/Applications/Ghostty.app/Contents/MacOS/ghostty");
-        bundled.is_file().then_some(bundled)
-    });
-    checks.push(match ghostty.as_deref().and_then(Path::to_str) {
-        None => Check::fail(
-            "ghostty",
-            "not found. Graveyard runs inside Ghostty 1.4 or newer.",
-        ),
-        Some(path) => match process::output(path, &["+version"], Duration::from_secs(10)) {
-            Ok(text) => Check::pass(
-                "ghostty",
-                text.lines().next().unwrap_or("").trim().to_owned(),
-            ),
-            Err(error) => Check::warn(
-                "ghostty",
-                format!("found, but its version is unknown: {error}"),
-            ),
-        },
+    checks.push(match terminal::provider_version() {
+        Ok(version) => Check::pass("terminal", version),
+        Err(error) => Check::fail("terminal", error.to_string()),
     });
     let state = &store.directory;
     let current = runtime_env::home()
@@ -539,8 +524,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<i32> {
             runtime::run_host(&store.directory, &id, &cwd, &label, &cmd)?;
             0
         }
-        Commands::Attach { pty, slot } => {
-            runtime::run_attach(&store.directory, &pty, slot.as_deref())?;
+        Commands::Attach { pty, slot, sidebar } => {
+            runtime::run_attach(&store.directory, &pty, slot.as_deref(), sidebar)?;
             0
         }
     };

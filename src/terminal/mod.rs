@@ -1,12 +1,11 @@
-//! The terminal application, as far as Graveyard needs one.
-//!
-//! The sidebar asks a terminal for a small set of things: list its panes, focus
-//! or close one, title one, and build a grid of panes beside the sidebar. That
-//! is the whole [`Terminals`] trait. Ghostty is the only implementation; tests
-//! use a fake. Nothing outside this module names a terminal application.
+//! Terminal providers and the pane operations used by the sidebar.
 
 mod applescript;
 pub mod ghostty;
+mod provider;
+mod rex;
+pub mod sizing;
+pub use provider::{host, provider_version};
 
 use crate::{Result, invalid};
 use std::collections::HashSet;
@@ -26,7 +25,7 @@ pub struct Surface {
 pub struct GridCell {
     pub cwd: PathBuf,
     pub title: String,
-    pub command: String,
+    pub command: Vec<String>,
 }
 
 /// A request to rebuild the grid of panes to the right of the sidebar.
@@ -43,26 +42,20 @@ pub struct Grid {
 }
 
 pub trait Terminals: Send + Sync {
-    /// Every open pane.
+    /// Panes in the window containing this sidebar.
     fn inventory(&self) -> Result<Vec<Surface>>;
+    /// Resolve the calling pane in this inventory. TTY-based providers use the default.
+    fn sidebar(&self, surfaces: &[Surface], tty: Option<&str>) -> Option<Uuid> {
+        match_surface(surfaces, tty?).ok()
+    }
     fn focus(&self, id: Uuid) -> Result<()>;
     /// Closes one pane. A pane that is already gone is not an error.
     fn close(&self, id: Uuid) -> Result<()>;
     fn set_title(&self, id: Uuid, title: &str) -> Result<()>;
     /// Builds the grid and returns the new panes in row-major order.
     fn apply_grid(&self, grid: &Grid) -> Result<Vec<Uuid>>;
-    /// Moves the right edge of a pane by `points`. A positive distance widens it.
-    fn resize(&self, id: Uuid, points: i32) -> Result<()>;
-}
-
-/// The terminal application this process is running in.
-pub fn host() -> Result<Box<dyn Terminals>> {
-    if std::env::var_os("GHOSTTY_SURFACE_ID").is_some_and(|value| !value.is_empty()) {
-        return Ok(Box::new(ghostty::Ghostty::new()));
-    }
-    Err(invalid(
-        "graveyard runs inside Ghostty. Open a Ghostty tab and run it there.",
-    ))
+    /// Fit the sidebar after the grid opens, using the first new pane as its neighbor.
+    fn fit_sidebar(&self, sidebar: Uuid, neighbor: Uuid, width: sizing::Width);
 }
 
 /// Parses a pane listing, one `id<TAB>tty` per line, and rejects one that
@@ -133,9 +126,15 @@ pub(crate) fn validate_grid(grid: &Grid) -> Result<()> {
                 "working directory must be an absolute path without control characters",
             ));
         }
-        if cell.command.trim().is_empty()
-            || cell.command.len() > 32_768
-            || cell.command.chars().any(char::is_control)
+        if cell
+            .command
+            .first()
+            .is_none_or(|program| program.is_empty())
+            || cell.command.iter().map(String::len).sum::<usize>() > 32_768
+            || cell
+                .command
+                .iter()
+                .any(|arg| arg.chars().any(char::is_control))
         {
             return Err(invalid(
                 "pane command is empty or contains control characters",

@@ -93,6 +93,17 @@ impl Terminals for RecordingTerminal {
             .collect())
     }
 
+    fn fit_sidebar(
+        &self,
+        sidebar: Uuid,
+        _neighbor: Uuid,
+        width: graveyard::terminal::sizing::Width,
+    ) {
+        graveyard::terminal::sizing::fit_in_points(width, |points| self.resize(sidebar, points));
+    }
+}
+
+impl RecordingTerminal {
     fn resize(&self, id: Uuid, points: i32) -> Result<()> {
         self.check()?;
         self.calls
@@ -195,7 +206,8 @@ fn launching_starts_a_session_and_builds_the_grid_beside_the_sidebar() {
     assert!(
         grids[0].cells[0]
             .command
-            .contains(&format!("attach --pty '{key}'"))
+            .windows(3)
+            .any(|args| args == ["attach", "--pty", &key])
     );
     // The person's own pane in that tab is not Graveyard's to close.
     assert!(grids[0].stale.is_empty());

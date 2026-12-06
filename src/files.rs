@@ -12,8 +12,17 @@ pub struct Lock {
     _file: std::fs::File,
 }
 impl Lock {
-    #[cfg(unix)]
     pub fn acquire(path: &Path) -> Result<Self> {
+        Self::open(path, libc::LOCK_EX | libc::LOCK_NB)
+    }
+
+    /// Wait for a short read-modify-write transaction to finish.
+    pub(crate) fn exclusive(path: &Path) -> Result<Self> {
+        Self::open(path, libc::LOCK_EX)
+    }
+
+    #[cfg(unix)]
+    fn open(path: &Path, operation: libc::c_int) -> Result<Self> {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
         let parent = path.parent().ok_or_else(|| invalid("lock has no parent"))?;
@@ -26,9 +35,12 @@ impl Lock {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
-        // SAFETY: valid owned descriptor; nonblocking advisory lock, released on close.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        // SAFETY: flock operates on an owned descriptor and is released on close.
+        while unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
             let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
             if error.kind() == std::io::ErrorKind::WouldBlock {
                 return Err(fault(
                     FaultKind::Busy,
@@ -40,7 +52,7 @@ impl Lock {
         Ok(Self { _file: file })
     }
     #[cfg(not(unix))]
-    pub fn acquire(_path: &Path) -> Result<Self> {
+    fn open(_path: &Path, _operation: libc::c_int) -> Result<Self> {
         Err(invalid("file locking currently requires a Unix platform"))
     }
 }

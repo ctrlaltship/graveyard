@@ -12,7 +12,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{FRAME_INPUT, FRAME_RESIZE, ViewportBinding, ViewportTarget};
+use super::viewport::{self, ViewportBinding, ViewportTarget};
+use super::{FRAME_INPUT, FRAME_RESIZE};
 use crate::{Result, invalid, native};
 
 /// Keys are not read from the terminal while this much input waits for the host.
@@ -149,14 +150,19 @@ impl Link {
 }
 
 /// Runs a viewport in this terminal until its session ends or it is told to close.
-pub fn run_attach(state_dir: &Path, initial_pty_id: &str, slot: Option<&str>) -> Result<()> {
-    let mut pty_id = super::valid_pty_id(initial_pty_id)?;
+pub fn run_attach(
+    state_dir: &Path,
+    initial_pty_id: &str,
+    slot: Option<&str>,
+    sidebar_id: Option<uuid::Uuid>,
+) -> Result<()> {
+    let initial_pty_id = super::valid_pty_id(initial_pty_id)?;
     let slot_id = slot
         .map(str::trim)
         .filter(|slot| !slot.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("vp-{}", std::process::id()));
-    super::valid_slot_id(&slot_id)?;
+    viewport::valid_slot_id(&slot_id)?;
     // SAFETY: the handler only stores to an atomic. It is installed without
     // SA_RESTART so a resize or a retarget wakes `poll` at once.
     unsafe {
@@ -165,31 +171,28 @@ pub fn run_attach(state_dir: &Path, initial_pty_id: &str, slot: Option<&str>) ->
         libc::sigemptyset(&mut action.sa_mask);
         libc::sigaction(libc::SIGWINCH, &action, std::ptr::null_mut());
     }
-    let me = native::brief(std::process::id())
-        .map(|brief| brief.key())
-        .unwrap_or_default();
-    let tty = native::own_tty().unwrap_or_default();
-    let register = |pty_id: &str| {
-        super::write_viewport(
-            state_dir,
-            &ViewportBinding {
-                slot_id: slot_id.clone(),
-                pty_id: pty_id.to_owned(),
-                attach_pid: std::process::id(),
-                attach_key: me.clone(),
-                viewport_tty: tty.clone(),
-                updated_at: super::unix_now(),
-            },
-        )
+    let mut client = ViewportBinding {
+        slot_id: slot_id.clone(),
+        pty_id: initial_pty_id,
+        attach_pid: std::process::id(),
+        attach_key: native::brief(std::process::id())?.key(),
+        sidebar_id,
+        pane_id: None,
+        viewport_tty: native::own_tty().unwrap_or_default(),
+        updated_at: super::unix_now(),
     };
-    register(&pty_id)?;
-    let mut link = match Link::open(state_dir, &pty_id, Duration::from_millis(1500)) {
-        Ok(link) => link,
-        Err(error) => {
-            super::remove_viewport(state_dir, &slot_id);
-            return Err(error);
-        }
-    };
+    if !viewport::register(state_dir, &mut client)? {
+        return Ok(());
+    }
+    let outcome = relay(state_dir, &client);
+    viewport::unregister(state_dir, &client);
+    outcome
+}
+
+fn relay(state_dir: &Path, client: &ViewportBinding) -> Result<()> {
+    let slot_id = &client.slot_id;
+    let mut pty_id = client.pty_id.clone();
+    let mut link = Link::open(state_dir, &pty_id, Duration::from_millis(1500))?;
     let _raw = RawTerminal::enter();
     let mut keys = [0u8; 4096];
     let mut output = [0u8; 16_384];
@@ -287,7 +290,7 @@ pub fn run_attach(state_dir: &Path, initial_pty_id: &str, slot: Option<&str>) ->
                 link.size = size;
                 link.queue_resize();
             }
-            match super::viewport_target(state_dir, &slot_id) {
+            match viewport::viewport_target(state_dir, slot_id) {
                 Some(ViewportTarget::Close) => break,
                 Some(ViewportTarget::Show(target))
                     if target != pty_id && Instant::now() >= next_retarget =>
@@ -302,10 +305,9 @@ pub fn run_attach(state_dir: &Path, initial_pty_id: &str, slot: Option<&str>) ->
                         let mut out = io::stdout().lock();
                         let _ = out.write_all(CLEAR_VIEWPORT);
                         let _ = out.flush();
+                    } else {
+                        viewport::revert_move(state_dir, slot_id, &target, &pty_id)?;
                     }
-                    // Either way the record names what this pane shows. A target
-                    // that is not running is not asked for again and again.
-                    let _ = register(&pty_id);
                 }
                 _ => {}
             }
@@ -322,7 +324,6 @@ pub fn run_attach(state_dir: &Path, initial_pty_id: &str, slot: Option<&str>) ->
             let _ = out.flush();
         }
     }
-    super::remove_viewport(state_dir, &slot_id);
     Ok(())
 }
 

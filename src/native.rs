@@ -433,6 +433,17 @@ pub fn signal_group(key: &str, signal: libc::c_int) -> bool {
     unsafe { libc::kill(-(pid as i32), signal) == 0 }
 }
 
+/// Whether the caller runs in the same terminal session as this pane's root process.
+#[cfg(unix)]
+pub fn shares_terminal_session(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: getsid reads the session ID and has no pointer arguments.
+    let (own, other) = unsafe { (libc::getsid(0), libc::getsid(pid)) };
+    own > 0 && own == other
+}
+
 /// The controlling terminal of this process, read from its own descriptors.
 #[cfg(unix)]
 pub fn own_tty() -> Option<String> {

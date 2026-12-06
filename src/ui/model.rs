@@ -266,16 +266,7 @@ fn viewport_for(
     let viewport = viewports
         .iter()
         .find(|viewport| viewport.pty_id.eq_ignore_ascii_case(key))?;
-    let tty = Path::new(&viewport.viewport_tty).file_name();
-    let terminal = tty.and_then(|tty| {
-        let mut matches = surfaces
-            .iter()
-            .filter(|surface| Path::new(&surface.tty).file_name() == Some(tty));
-        match (matches.next(), matches.next()) {
-            (Some(surface), None) => Some(surface.id),
-            _ => None,
-        }
-    });
+    let terminal = super::panes::pane_of(viewport, surfaces);
     Some(Viewport {
         slot: viewport.slot_id.clone(),
         terminal,
@@ -285,7 +276,11 @@ fn viewport_for(
 /// Builds the sidebar's view of every coordinator. `surfaces` is the latest
 /// pane inventory, or empty when none has been taken yet.
 pub fn collect(store: &Store, surfaces: &[Surface], with_workers: bool) -> Snapshot {
-    let mut snapshot = collect_coordinators(store, surfaces);
+    let mut snapshot = collect_coordinators(
+        store,
+        surfaces,
+        &runtime::list_live_viewports(&store.directory),
+    );
     if with_workers {
         let binary = crate::acpee::find();
         for row in snapshot.coordinators.iter_mut().filter(|row| row.running) {
@@ -301,7 +296,11 @@ pub fn collect(store: &Store, surfaces: &[Surface], with_workers: bool) -> Snaps
     snapshot
 }
 
-pub(super) fn collect_coordinators(store: &Store, surfaces: &[Surface]) -> Snapshot {
+pub(super) fn collect_coordinators(
+    store: &Store,
+    surfaces: &[Surface],
+    viewports: &[ViewportBinding],
+) -> Snapshot {
     let state_dir = &store.directory;
     let enrolled = enroll::list(state_dir);
     let mut snapshot = Snapshot::default();
@@ -331,7 +330,6 @@ pub(super) fn collect_coordinators(store: &Store, surfaces: &[Surface]) -> Snaps
         .into_iter()
         .map(|meta| (meta.pty_id.clone(), meta))
         .collect();
-    let viewports = runtime::list_live_viewports(state_dir);
     let children = if hosts.is_empty() {
         HashMap::new()
     } else {
@@ -394,7 +392,7 @@ pub(super) fn collect_coordinators(store: &Store, surfaces: &[Surface]) -> Snaps
             detail,
             since,
             session_id: binding.map(|binding| binding.session.session_id.to_string()),
-            viewport: viewport_for(key, &viewports, surfaces),
+            viewport: viewport_for(key, viewports, surfaces),
             running: host.is_some(),
             created_at: launch
                 .as_ref()

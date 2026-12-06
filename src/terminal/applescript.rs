@@ -9,24 +9,29 @@
 //! text, while a comparison in AppleScript ignores case. So every script finds
 //! the terminal first and then works with the ID Ghostty itself reported.
 
-/// Prints one line per pane: its ID, a tab, and its tty.
-///
-/// The IDs are read in one request. Each tty is then asked of that exact ID, so
-/// a pane that opens or closes in between can never pair an ID with another
-/// pane's tty.
-pub const INVENTORY_SCRIPT: &str = r#"on run
-    set sep to character id 9
-    set out to ""
+/// List the ID and tty of each pane in the sidebar's own tab.
+pub const INVENTORY_SCRIPT: &str = r#"on run argv
+    set sidebarTty to item 1 of argv
     tell application "Ghostty"
         if not running then error "Ghostty is not running"
-        set ids to id of terminals
-        repeat with oneId in ids
-            try
-                set out to out & (oneId as text) & sep & (tty of terminal id (oneId as text) as text) & linefeed
-            end try
+        repeat with w in windows
+            repeat with tb in tabs of w
+                set foundSidebar to false
+                set out to ""
+                set paneIds to id of terminals of tb
+                repeat with oneId in paneIds
+                    try
+                        set paneId to oneId as text
+                        set paneTty to tty of terminal id paneId as text
+                        set out to out & paneId & (character id 9) & paneTty & linefeed
+                        if paneTty is sidebarTty then set foundSidebar to true
+                    end try
+                end repeat
+                if foundSidebar then return out
+            end repeat
         end repeat
+        return ""
     end tell
-    return out
 end run"#;
 
 pub const FOCUS_SCRIPT: &str = r#"on run argv

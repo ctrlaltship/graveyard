@@ -74,7 +74,12 @@ pub fn automation_fault(message: impl AsRef<str>) -> Error {
 
 impl Terminals for Ghostty {
     fn inventory(&self) -> Result<Vec<Surface>> {
-        let text = self.run(&["-e", INVENTORY_SCRIPT], Duration::from_secs(10))?;
+        let tty = crate::native::own_tty()
+            .ok_or_else(|| crate::invalid("the sidebar has no controlling terminal"))?;
+        let text = self.run(
+            &["-e", INVENTORY_SCRIPT, "--", &tty],
+            Duration::from_secs(10),
+        )?;
         parse_inventory(&text)
     }
 
@@ -126,7 +131,11 @@ impl Terminals for Ghostty {
                 Some(cell) => args.extend([
                     cell.cwd.to_string_lossy().into_owned(),
                     cell.title.clone(),
-                    cell.command.clone(),
+                    cell.command
+                        .iter()
+                        .map(|arg| crate::sessions::shell_quote(arg))
+                        .collect::<Vec<_>>()
+                        .join(" "),
                 ]),
                 None => args.extend([String::new(), String::new(), String::new()]),
             }
@@ -140,6 +149,12 @@ impl Terminals for Ghostty {
             .collect())
     }
 
+    fn fit_sidebar(&self, sidebar: Uuid, _neighbor: Uuid, width: super::sizing::Width) {
+        super::sizing::fit_in_points(width, |points| self.resize(sidebar, points));
+    }
+}
+
+impl Ghostty {
     fn resize(&self, id: Uuid, points: i32) -> Result<()> {
         if points == 0 {
             return Ok(());

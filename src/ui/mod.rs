@@ -10,6 +10,7 @@ pub mod effects;
 pub mod git;
 pub mod input;
 pub mod model;
+mod panes;
 pub mod render;
 mod scroll;
 pub mod state;
@@ -308,7 +309,7 @@ fn collect_snapshots(
     let mut watcher_down: Option<Instant> = None;
     let mut watcher_restarted: Option<Instant> = None;
     loop {
-        let mut snapshot = model::collect_coordinators(&reader.store, &reader.surfaces());
+        let mut snapshot = reader.snapshot();
         workers.refresh(&mut snapshot, Instant::now());
         // The watcher needs a moment to report after it starts, so a
         // watcher that only just went quiet is not worth a line. One that
